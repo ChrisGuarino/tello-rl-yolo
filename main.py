@@ -4,11 +4,8 @@ import pygame
 from pygame.locals import *
 import numpy as np
 import time
-import os
-import json
-from utils.utils import get_yolo_boxes
 from utils.bbox import draw_boxes
-from keras.models import load_model
+from detector import YoloDetector
 import logging
 import threading
 import queue
@@ -25,17 +22,17 @@ S = 60
 # Frames per second of the pygame window display
 FPS = 25
 
-#setting config path for YOLO config
-config_path = './zoo/config_voc.json'
-with open(config_path) as config_buffer:
-    config = json.load(config_buffer)
+# YOLOv8 settings
+YOLO_WEIGHTS = 'yolov8n.pt'
+YOLO_CONF = 0.25
+YOLO_IOU = 0.45
+YOLO_IMG_SIZE = 640
 
 
 ###############################
 #   Set some parameter
 ###############################
-net_h, net_w = 416, 416  # a multiple of 32, the smaller the faster
-obj_thresh, nms_thresh = 0.90, 0.45
+obj_thresh = YOLO_CONF
 
 # Create queue for thread to find box in frame
 box_q = queue.Queue()
@@ -44,6 +41,9 @@ global frame_glob
 frame_glob = []
 box_glob = []
 
+# Detector metadata shared with the main thread
+detector_labels = []
+person_class_id = None
 
 
 
@@ -52,13 +52,21 @@ def box_thread():
     input : frame_glob (416x416)
     output : put box and actions in queue.
     """
-    global frame_glob
+    global frame_glob, detector_labels, person_class_id
     frame_glob = []
     ###############################
-    #   Load the model for YOLO detection
+    #   Load the model for YOLO detection (PyTorch)
     ###############################
-    os.environ['CUDA_VISIBLE_DEVICES'] = config['train']['gpus']
-    infer_model = load_model(config['train']['saved_weights_name'])
+    detector = YoloDetector(
+        weights=YOLO_WEIGHTS,
+        conf=YOLO_CONF,
+        iou=YOLO_IOU,
+        img_size=YOLO_IMG_SIZE,
+    )
+    detector_labels = detector.labels
+    person_class_id = detector.class_id('person')
+    if person_class_id is None:
+        raise ValueError('person class not found in detector labels')
 
     ###############################
     #   Load the model for RL agent
@@ -73,17 +81,17 @@ def box_thread():
     while True:
         try:
             print('thread size: ' + str(len(frame_glob)))
-            # call prection function of YOLO algorithm to return boxes
-            boxes = \
-                get_yolo_boxes(infer_model, [frame_glob],
-                               net_h, net_w, config['model']['anchors'], obj_thresh, nms_thresh)[0]
+            if len(frame_glob) == 0:
+                time.sleep(0.01)
+                continue
+            boxes = detector.detect(frame_glob)
             frame_glob = []
             print('ok')
             if len(boxes) > 0:          # only if a least one box is detected
                 filter_boxes = []
                 actions_f = []
                 for box in boxes:
-                    if box.get_label() == 14:  # filter on the person class (ID =14)
+                    if box.get_label() == person_class_id:  # filter on the person class
                         
                         #calculate area of bounding box
                         area = (box.xmax - box.xmin) * (box.ymax - box.ymin) 
@@ -114,7 +122,7 @@ thread_box.start()
 
 
 def get_dist(x, y):
-    ""ff""
+    "ff"
     dist = np.sqrt((np.square(np.array([x, y]) - np.array([480, 360]))).sum())
     return dist
 
@@ -160,7 +168,7 @@ class FrontEnd(object):
 
     def run(self):
 
-        global frame_glob
+        global frame_glob, detector_labels, person_class_id
         fourcc = cv2.VideoWriter_fourcc(*'XVID')
         out = cv2.VideoWriter('output.avi', fourcc, 25.0, (960, 720))
         if not self.tello.connect():
@@ -230,7 +238,8 @@ class FrontEnd(object):
                 area_p = (area / 691200.) * 100.0
                 box_x = int((box.xmax - box.xmin) / 2) + box.xmin
                 box_y = int((box.ymax - box.ymin) / 2) + box.ymin
-                draw_boxes(frame, box_list, config['model']['labels'], obj_thresh)
+                if detector_labels:
+                    draw_boxes(frame, box_list, detector_labels, obj_thresh)
                 done = bool(get_dist(box_x, box_y) < 100 and (15 < area_p < 50))
 
                 #If not done keep setting speeds
