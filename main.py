@@ -9,7 +9,10 @@ from detector import YoloDetector
 import logging
 import threading
 import queue
-from agents.rl_drone import RLAgent
+try:
+    from agents.rl_drone import RLAgent
+except Exception:
+    RLAgent = None
 from agents.drone_sim_env import drone_sim
 
 LOG_FILENAME = 'output.log'
@@ -27,6 +30,9 @@ YOLO_WEIGHTS = 'yolov8n.pt'
 YOLO_CONF = 0.25
 YOLO_IOU = 0.45
 YOLO_IMG_SIZE = 640
+
+# Toggle RL control; set False to bypass Keras-based DDPG.
+USE_RL = False
 
 
 ###############################
@@ -69,14 +75,18 @@ def box_thread():
         raise ValueError('person class not found in detector labels')
 
     ###############################
-    #   Load the model for RL agent
+    #   Load the model for RL agent (optional)
     ###############################
-    ENV_NAME = 'drone'
-    env = drone_sim()
-    agent = RLAgent(env)
-    agent.agent.load_weights('ddpg_{}_weights.h5f'.format(ENV_NAME))
-    agent.agent.test(env, nb_episodes=1, visualize=False, verbose=1, nb_max_episode_steps=10, start_step_policy=1)
-    logging.debug('x,y,area_p,Ax,Ay')
+    agent = None
+    if USE_RL:
+        if RLAgent is None:
+            raise RuntimeError('RLAgent unavailable; disable USE_RL or install Keras deps')
+        ENV_NAME = 'drone'
+        env = drone_sim()
+        agent = RLAgent(env)
+        agent.agent.load_weights('ddpg_{}_weights.h5f'.format(ENV_NAME))
+        agent.agent.test(env, nb_episodes=1, visualize=False, verbose=1, nb_max_episode_steps=10, start_step_policy=1)
+        logging.debug('x,y,area_p,Ax,Ay')
 
     while True:
         try:
@@ -101,8 +111,11 @@ def box_thread():
                         box_x = int((box.xmax - box.xmin) / 2) + box.xmin   
                         box_y = int((box.ymax - box.ymin) / 2) + box.ymin
                         
-                        #pass x,y coordinate to DDPG to get actions
-                        actions = agent.agent.forward([box_x, box_y])
+                        #pass x,y coordinate to DDPG to get actions (or bypass)
+                        if USE_RL:
+                            actions = agent.agent.forward([box_x, box_y])
+                        else:
+                            actions = [0, 0]
                         
                         #log debug info
                         logging.debug('%d,%d,%d,%d,%d' % (box_x, box_y, area_p, actions[0], actions[1]))
